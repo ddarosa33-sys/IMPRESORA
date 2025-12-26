@@ -1,0 +1,376 @@
+<meta name='viewport' content='width=device-width, initial-scale=1'/><!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Loboprint - Cloud Print Service</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <!-- Firebase SDK -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js";
+        import { getFirestore, collection, addDoc, query, onSnapshot, serverTimestamp, doc, setDoc } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-firestore.js";
+
+        // Configuración de Firebase (proporcionada por el entorno)
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'loboprint-default';
+        
+        // Inicialización de Firebase
+        let app, auth, db;
+        if (firebaseConfig.apiKey) {
+            app = initializeApp(firebaseConfig);
+            auth = getAuth(app);
+            db = getFirestore(app);
+        }
+
+        // Estado de la Aplicación
+        window.state = {
+            user: null,
+            connectedDevice: null,
+            currentMode: 'color',
+            history: []
+        };
+
+        // Autenticación (Regla 3)
+        const initApp = async () => {
+            if (!auth) return;
+            
+            try {
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error("Error de autenticación:", error);
+            }
+
+            onAuthStateChanged(auth, (user) => {
+                window.state.user = user;
+                if (user) {
+                    document.getElementById('user-id-display').innerText = `ID: ${user.uid}`;
+                    loadPrintHistory(user.uid);
+                }
+            });
+        };
+
+        // Escuchar historial de impresión (Regla 1 y 2)
+        const loadPrintHistory = (uid) => {
+            if (!db) return;
+            const historyRef = collection(db, 'artifacts', appId, 'users', uid, 'history');
+            
+            onSnapshot(historyRef, (snapshot) => {
+                const items = [];
+                snapshot.forEach(doc => items.push({ id: doc.id, ...doc.data() }));
+                // Ordenar en memoria (Regla 2)
+                window.state.history = items.sort((a, b) => b.timestamp - a.timestamp);
+                renderHistory();
+            }, (error) => console.error("Error en Firestore:", error));
+        };
+
+        // Guardar impresión en la nube
+        window.savePrintJob = async (jobData) => {
+            if (!db || !window.state.user) return;
+            try {
+                const historyRef = collection(db, 'artifacts', appId, 'users', window.state.user.uid, 'history');
+                await addDoc(historyRef, {
+                    ...jobData,
+                    timestamp: serverTimestamp()
+                });
+            } catch (error) {
+                console.error("Error guardando trabajo:", error);
+            }
+        };
+
+        window.onload = initApp;
+    </script>
+    <style>
+        .preview-canvas { box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1); }
+        .grayscale { filter: grayscale(100%); }
+        .loader { border-top-color: #ea580c; animation: spinner 1.5s linear infinite; }
+        @keyframes spinner { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
+    </style>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen">
+
+    <nav class="bg-white border-b border-slate-200 sticky top-0 z-40">
+        <div class="max-w-7xl mx-auto px-4 h-16 flex items-center justify-between">
+            <div class="flex items-center gap-2">
+                <div class="bg-orange-600 p-2 rounded-lg text-white">
+                    <i class="fas fa-paw"></i>
+                </div>
+                <span class="text-xl font-bold tracking-tight text-slate-800">Loboprint <span class="text-orange-600">Cloud</span></span>
+            </div>
+            <div class="flex items-center gap-4">
+                <span id="user-id-display" class="hidden md:block text-[10px] font-mono bg-slate-100 px-2 py-1 rounded text-slate-500">Cargando...</span>
+                <div id="status-badge" class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-100 text-slate-600 text-xs font-medium">
+                    <div class="w-2 h-2 rounded-full bg-slate-400"></div> Offline
+                </div>
+            </div>
+        </div>
+    </nav>
+
+    <main class="max-w-7xl mx-auto px-4 py-8 grid grid-cols-1 lg:grid-cols-12 gap-8">
+        
+        <!-- Columna Izquierda: Controles -->
+        <div class="lg:col-span-4 space-y-6">
+            
+            <!-- Selector de Archivos -->
+            <section class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+                <h2 class="text-sm font-bold text-slate-400 uppercase tracking-wider mb-4">1. Subir Contenido</h2>
+                <div id="drop-zone" class="relative group border-2 border-dashed border-slate-200 rounded-xl p-8 transition-all hover:border-orange-500 hover:bg-orange-50/50 cursor-pointer">
+                    <input type="file" id="file-input" class="absolute inset-0 opacity-0 cursor-pointer" accept="image/*">
+                    <div class="text-center">
+                        <i class="fas fa-cloud-upload-alt text-3xl text-slate-300 group-hover:text-orange-500 mb-3 transition-colors"></i>
+                        <p class="text-sm font-medium text-slate-600">Haz clic o arrastra fotos</p>
+                        <p class="text-xs text-slate-400 mt-1">PNG, JPG hasta 15MB</p>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Configuración -->
+            <section class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+                <h2 class="text-sm font-bold text-slate-400 uppercase tracking-wider mb-4">2. Configuración</h2>
+                <div class="space-y-4">
+                    <div>
+                        <label class="text-xs font-bold text-slate-500 block mb-2">MODO DE COLOR</label>
+                        <div class="flex p-1 bg-slate-100 rounded-lg">
+                            <button onclick="updateMode('color')" id="mode-color" class="flex-1 py-2 text-xs font-bold rounded-md bg-white shadow-sm text-orange-600">COLOR</button>
+                            <button onclick="updateMode('bw')" id="mode-bw" class="flex-1 py-2 text-xs font-bold rounded-md text-slate-500">B&N</button>
+                        </div>
+                    </div>
+                    <div>
+                        <label class="text-xs font-bold text-slate-500 block mb-2">TAMAÑO DE PAPEL</label>
+                        <select id="paper-size" class="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-sm focus:ring-2 focus:ring-orange-500 outline-none">
+                            <option value="a4">Papel A4 Estándar</option>
+                            <option value="photo">Foto 4x6 (10x15cm)</option>
+                            <option value="polaroid">Estilo Retro Polaroid</option>
+                        </select>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Conectividad -->
+            <section class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+                <h2 class="text-sm font-bold text-slate-400 uppercase tracking-wider mb-4">3. Conexión Inalámbrica</h2>
+                <div class="grid grid-cols-1 gap-3">
+                    <button onclick="connect('WiFi')" class="flex items-center justify-between p-3 rounded-xl border border-slate-100 hover:border-blue-200 hover:bg-blue-50 transition-all group">
+                        <div class="flex items-center gap-3">
+                            <div class="w-10 h-10 rounded-lg bg-blue-100 text-blue-600 flex items-center justify-center"><i class="fas fa-wifi"></i></div>
+                            <div class="text-left"><p class="text-sm font-bold">WiFi Direct</p><p class="text-[10px] text-slate-400">Impresoras de red</p></div>
+                        </div>
+                        <i class="fas fa-plus text-slate-300 group-hover:text-blue-500"></i>
+                    </button>
+                    <button onclick="connect('Bluetooth')" class="flex items-center justify-between p-3 rounded-xl border border-slate-100 hover:border-orange-200 hover:bg-orange-50 transition-all group">
+                        <div class="flex items-center gap-3">
+                            <div class="w-10 h-10 rounded-lg bg-orange-100 text-orange-600 flex items-center justify-center"><i class="fab fa-bluetooth-b"></i></div>
+                            <div class="text-left"><p class="text-sm font-bold">Bluetooth</p><p class="text-[10px] text-slate-400">Dispositivos móviles</p></div>
+                        </div>
+                        <i class="fas fa-plus text-slate-300 group-hover:text-orange-500"></i>
+                    </button>
+                </div>
+            </section>
+        </div>
+
+        <!-- Columna Derecha: Preview e Historial -->
+        <div class="lg:col-span-8 space-y-6">
+            
+            <!-- Vista Previa -->
+            <section class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden min-h-[500px] flex flex-col">
+                <div class="p-4 border-b border-slate-100 bg-slate-50/50 flex justify-between items-center">
+                    <span class="text-xs font-bold text-slate-500">VISTA PREVIA DE IMPRESIÓN</span>
+                    <span id="job-status" class="text-[10px] font-bold text-orange-600 hidden">PROCESANDO...</span>
+                </div>
+                
+                <div class="flex-1 flex flex-col items-center justify-center p-8 relative">
+                    <div id="placeholder" class="text-center opacity-40">
+                        <i class="fas fa-print text-6xl mb-4"></i>
+                        <p class="font-medium">No hay archivos seleccionados</p>
+                    </div>
+
+                    <div id="preview-box" class="hidden flex flex-col items-center gap-8 w-full">
+                        <div id="paper-render" class="preview-canvas bg-white p-4 transition-all duration-500 origin-center">
+                            <img id="img-render" src="" alt="Preview" class="max-w-full h-auto rounded-sm">
+                        </div>
+                        
+                        <div class="w-full max-w-sm">
+                            <div id="progress-container" class="hidden mb-4">
+                                <div class="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
+                                    <div id="progress-bar" class="h-full bg-orange-600 w-0 transition-all duration-300"></div>
+                                </div>
+                            </div>
+                            <button id="print-btn" onclick="executePrint()" class="w-full bg-slate-900 text-white py-4 rounded-xl font-bold shadow-xl hover:bg-orange-600 transition-all transform active:scale-95 flex items-center justify-center gap-3">
+                                <i class="fas fa-bolt"></i> EMPEZAR IMPRESIÓN
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Modal de Búsqueda -->
+                    <div id="search-modal" class="hidden absolute inset-0 z-20 bg-white/95 flex flex-col items-center justify-center text-center p-6">
+                        <div class="loader w-16 h-16 border-4 border-slate-100 rounded-full mb-6"></div>
+                        <h3 class="text-xl font-bold mb-2">Buscando Impresoras</h3>
+                        <p class="text-slate-500 text-sm max-w-xs mb-8">Loboprint está escaneando frecuencias locales para encontrar dispositivos compatibles.</p>
+                        <button onclick="closeModal()" class="text-xs font-bold text-slate-400 hover:text-slate-800 uppercase tracking-widest">Cancelar</button>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Historial Reciente -->
+            <section class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
+                <div class="flex items-center justify-between mb-6">
+                    <h2 class="text-sm font-bold text-slate-400 uppercase tracking-wider">Historial Cloud (Últimos 10)</h2>
+                    <i class="fas fa-cloud text-slate-300"></i>
+                </div>
+                <div id="history-list" class="space-y-3">
+                    <p class="text-center text-slate-400 text-xs py-8 italic">No hay registros de impresión previos.</p>
+                </div>
+            </section>
+        </div>
+    </main>
+
+    <!-- Toast -->
+    <div id="toast" class="fixed bottom-8 left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white px-6 py-3 rounded-full text-sm font-medium shadow-2xl opacity-0 translate-y-4 transition-all pointer-events-none">
+        Mensaje de Loboprint
+    </div>
+
+    <script>
+        const el = {
+            fileInput: document.getElementById('file-input'),
+            placeholder: document.getElementById('placeholder'),
+            previewBox: document.getElementById('preview-box'),
+            imgRender: document.getElementById('img-render'),
+            paperRender: document.getElementById('paper-render'),
+            progressBar: document.getElementById('progress-bar'),
+            progressCont: document.getElementById('progress-container'),
+            historyList: document.getElementById('history-list'),
+            toast: document.getElementById('toast')
+        };
+
+        // Manejo de Archivos
+        el.fileInput.addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (file) {
+                const reader = new FileReader();
+                reader.onload = (ev) => {
+                    el.imgRender.src = ev.target.result;
+                    el.placeholder.classList.add('hidden');
+                    el.previewBox.classList.remove('hidden');
+                    notify("Foto lista para Loboprint");
+                };
+                reader.readAsDataURL(file);
+            }
+        });
+
+        // Configuración Visual
+        function updateMode(mode) {
+            window.state.currentMode = mode;
+            const isBW = mode === 'bw';
+            el.imgRender.classList.toggle('grayscale', isBW);
+            
+            document.getElementById('mode-color').className = isBW ? 'flex-1 py-2 text-xs font-bold rounded-md text-slate-500' : 'flex-1 py-2 text-xs font-bold rounded-md bg-white shadow-sm text-orange-600';
+            document.getElementById('mode-bw').className = isBW ? 'flex-1 py-2 text-xs font-bold rounded-md bg-white shadow-sm text-orange-600' : 'flex-1 py-2 text-xs font-bold rounded-md text-slate-500';
+        }
+
+        document.getElementById('paper-size').addEventListener('change', (e) => {
+            const val = e.target.value;
+            el.paperRender.className = "preview-canvas bg-white p-4 transition-all duration-500 origin-center";
+            if (val === 'photo') el.paperRender.classList.add('aspect-[3/2]', 'w-80');
+            if (val === 'polaroid') el.paperRender.classList.add('aspect-square', 'w-64', 'pb-16');
+            if (val === 'a4') el.paperRender.classList.add('aspect-[1/1.41]', 'w-72');
+        });
+
+        // Conectividad
+        function connect(type) {
+            document.getElementById('search-modal').classList.remove('hidden');
+            setTimeout(() => {
+                document.getElementById('search-modal').classList.add('hidden');
+                window.state.connectedDevice = type;
+                const badge = document.getElementById('status-badge');
+                badge.innerHTML = `<div class="w-2 h-2 rounded-full bg-green-500 animate-pulse"></div> Conectado (${type})`;
+                badge.classList.replace('bg-slate-100', 'bg-green-50');
+                badge.classList.replace('text-slate-600', 'text-green-700');
+                notify(`Impresora ${type} en línea`);
+            }, 2000);
+        }
+
+        function closeModal() {
+            document.getElementById('search-modal').classList.add('hidden');
+        }
+
+        // Simulación de Impresión y Persistencia
+        async function executePrint() {
+            if (!window.state.connectedDevice) return notify("Error: Conecta una impresora primero", "error");
+            
+            const btn = document.getElementById('print-btn');
+            btn.disabled = true;
+            el.progressCont.classList.remove('hidden');
+            document.getElementById('job-status').classList.remove('hidden');
+
+            let p = 0;
+            const step = () => {
+                p += Math.random() * 20;
+                if (p >= 100) {
+                    p = 100;
+                    el.progressBar.style.width = '100%';
+                    finalizePrint();
+                } else {
+                    el.progressBar.style.width = p + '%';
+                    setTimeout(step, 300);
+                }
+            };
+            step();
+        }
+
+        async function finalizePrint() {
+            const jobData = {
+                mode: window.state.currentMode,
+                device: window.state.connectedDevice,
+                paper: document.getElementById('paper-size').value,
+                status: 'completado'
+            };
+
+            if (window.savePrintJob) {
+                await window.savePrintJob(jobData);
+            }
+
+            setTimeout(() => {
+                notify("¡Impresión enviada con éxito!", "success");
+                el.progressCont.classList.add('hidden');
+                el.progressBar.style.width = '0%';
+                document.getElementById('job-status').classList.add('hidden');
+                document.getElementById('print-btn').disabled = false;
+            }, 500);
+        }
+
+        // Renderizado del Historial
+        function renderHistory() {
+            if (!window.state.history.length) return;
+            el.historyList.innerHTML = window.state.history.slice(0, 10).map(item => `
+                <div class="flex items-center justify-between p-3 bg-slate-50 rounded-xl border border-slate-100 text-xs">
+                    <div class="flex items-center gap-3">
+                        <div class="w-8 h-8 rounded bg-white flex items-center justify-center border border-slate-200">
+                            <i class="fas ${item.device === 'WiFi' ? 'fa-wifi text-blue-500' : 'fa-bluetooth text-orange-500'}"></i>
+                        </div>
+                        <div>
+                            <p class="font-bold text-slate-700">Impresión ${item.mode.toUpperCase()}</p>
+                            <p class="text-[10px] text-slate-400">${item.timestamp ? new Date(item.timestamp.seconds * 1000).toLocaleString() : 'Recién ahora'}</p>
+                        </div>
+                    </div>
+                    <span class="px-2 py-0.5 rounded-full bg-green-100 text-green-700 font-bold text-[9px]">ÉXITO</span>
+                </div>
+            `).join('');
+        }
+
+        function notify(msg, type = "info") {
+            el.toast.innerText = msg;
+            el.toast.classList.replace('bg-slate-900', type === 'error' ? 'bg-red-600' : 'bg-slate-900');
+            el.toast.classList.add('opacity-100', '-translate-y-2');
+            setTimeout(() => el.toast.classList.remove('opacity-100', '-translate-y-2'), 3000);
+        }
+    </script>
+</body>
+</html>
+
